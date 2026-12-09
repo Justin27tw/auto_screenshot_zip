@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-截圖自動壓縮歸檔工具 (Screenshot Auto Archiver) v3.2 (資安合規強化版)
+截圖自動壓縮歸檔工具 (Screenshot Auto Archiver) v3.3 (資安合規與零誤報強化版)
 ==================================================================
-資安與功能強化重點：
-1. 防範搜尋路徑劫持 (CWE-427)：呼叫 schtasks.exe 與 explorer.exe 一律解析並驗證
-   Windows System32 / Windows 絕對路徑。
-2. 全面封鎖符號連結與 NTFS 連接點 (Junction / Reparse Point)：透過 Win32
-   FILE_ATTRIBUTE_REPARSE_POINT (0x0400) 與 os.lstat() 檢測，杜絕目錄連接點繞過。
-3. 原子寫入機制 (Atomic Write, 防範 TOCTOU 與寫入損毀)：所有 JSON 設定、紀錄、索引
-   與暫存 ZIP 皆先寫入隨機高熵暫存檔，再以 os.replace() 原子替換。
-4. 嚴格命令行與 Win32 API 型別安全：過濾 Windows 環境變數展開符 (%)、處理尾端反斜線
-   跳脫問題，並將 SHFILEOPSTRUCTW.fAnyOperationsAborted 修正為 4-byte ctypes.c_int。
-5. 智慧去重 + 壓縮包存在性雙向驗證：保留原檔絕不重複壓縮；若原 ZIP 遭刪除或損毀，
-   下次執行自動偵測並補建壓縮包。
+v3.3 資安與掃描優化重點：
+1. 實體零網路隔離：移除 uuid 改用 secrets.token_hex，配合打包排除網路模組，
+   成品不再夾帶 _socket.pyd / _ssl.pyd，從底層杜絕網路外連與沙盒誤報。
+2. 全面路徑鏈與系統目錄防護：補齊來源目錄父層 Junction/Symlink 檢查、子路徑
+   全鏈節點檢驗，並封鎖磁碟根目錄與 Windows 系統目錄避免災難性誤刪。
+3. 原子獨佔寫入與檔案大小上限：使用 O_CREAT|O_EXCL 建立暫存檔（防 CWE-377），
+   並對 JSON 設定與索引檔強制容量上限防範 DoS。
+4. 跨行程獨佔鎖定（ArchiveJobLock）：防止背景排程與手動打包同時執行造成索引損毀。
+5. Win32 API 安全加固：SHFileOperationW 補齊 FOF_FILESONLY | FOF_NORECURSION、
+   32/64-bit ABI 對齊與顯式型別宣告；清理前強制比對原檔 SHA-256 防竄改。
+6. 嚴格命令列字元過濾：封鎖所有 Shell 特殊字元與環境變數展開符號。
 """
 
 from __future__ import annotations
@@ -30,12 +30,14 @@ import stat
 import subprocess
 import sys
 import threading
-import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+if sys.platform == "win32":
+    import msvcrt
 
 IMAGE_EXTENSIONS = {
     ".png",
@@ -54,14 +56,18 @@ VALID_SCHEDULE_MODES = {"daily", "interval"}
 VALID_INTERVAL_UNITS = {"minutes", "hours", "days"}
 VALID_DELETE_MODES = {"manual_review", "recycle", "delete", "keep"}
 TIME_HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+UNSAFE_CLI_CHARS = set('"%&|<>^;!\r\n\0')
 
 TASK_NAME = "ScreenshotAutoArchiver"
 DEFAULT_DATA_FOLDER_NAME = "ScreenshotArchiver_Data"
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
+MAX_CONFIG_BYTES = 1 * 1024 * 1024      # 1 MB
+MAX_DATA_JSON_BYTES = 32 * 1024 * 1024  # 32 MB
+
 
 def safe_print(message: str, error: bool = False) -> None:
-    """相容 PyInstaller --windowed（無主控台時 stdout/stderr 可能為 None）。"""
+    """相容無主控台視窗模式（stdout/stderr 可能為 None）。"""
     stream = sys.stderr if error else sys.stdout
     if stream is not None:
         try:
@@ -71,10 +77,7 @@ def safe_print(message: str, error: bool = False) -> None:
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
-    """
-    嚴格檢查路徑是否為符號連結 (Symlink) 或 Windows NTFS 連接點 (Junction / Reparse Point)。
-    使用 lstat 避免追蹤連結目標，防範目錄連接點繞過安全邊界檢查。
-    """
+    """嚴格檢查路徑是否為符號連結 (Symlink) 或 Windows NTFS 連接點 (Junction / Reparse Point)。"""
     try:
         if path.is_symlink():
             return True
@@ -90,7 +93,6 @@ def is_reparse_or_symlink(path: Path) -> bool:
     except FileNotFoundError:
         return False
     except OSError:
-        # 若無法讀取屬性，基於安全預設視為不可信任路徑
         return True
     return False
 
@@ -119,10 +121,75 @@ def ensure_no_reparse_in_parents(path: Path, stop_at: Optional[Path] = None) -> 
         current = parent
 
 
+def is_dangerous_system_dir(path: Path) -> bool:
+    """
+    封鎖磁碟根目錄與關鍵系統目錄，防止因誤操作或設定檔竄改
+    導致系統檔案遭掃描、壓縮或刪除。
+    """
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return True
+
+    if resolved == resolved.parent:
+        return True
+
+    if sys.platform == "win32":
+        norm = str(resolved).rstrip("\\").lower()
+        protected_roots = set()
+        for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_key)
+            if val:
+                protected_roots.add(str(Path(val).resolve()).rstrip("\\").lower())
+        sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\").lower()
+        protected_exact = {
+            f"{sys_drive}\\users",
+            f"{sys_drive}\\windows",
+            f"{sys_drive}\\program files",
+            f"{sys_drive}\\program files (x86)",
+            f"{sys_drive}\\programdata",
+        }
+        if norm in protected_exact:
+            return True
+        for root in protected_roots:
+            if norm == root or norm.startswith(root + "\\"):
+                return True
+    else:
+        norm = str(resolved)
+        for prefix in ("/bin", "/sbin", "/usr", "/etc", "/lib", "/proc", "/sys", "/dev", "/boot"):
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+
+    return False
+
+
+def assert_safe_work_dir(path: Path, label: str) -> None:
+    """驗證工作目錄不屬於系統敏感目錄且整條路徑鏈不含符號連結／連接點。"""
+    expanded = path.expanduser()
+    if is_reparse_or_symlink(expanded):
+        raise PermissionError(f"安全攔截：{label}不得為符號連結或連接點（{expanded}）。")
+    ensure_no_reparse_in_parents(expanded)
+    if is_dangerous_system_dir(expanded):
+        raise PermissionError(
+            f"安全攔截：{label}不得設為磁碟根目錄或系統核心目錄（{expanded}），請改選一般使用者子資料夾。"
+        )
+
+
+def safe_read_json(path: Path, max_bytes: int = MAX_DATA_JSON_BYTES) -> Any:
+    """安全讀取 JSON：拒絕符號連結並限制最大檔案大小，防範記憶體 DoS。"""
+    if not path.exists() or is_reparse_or_symlink(path) or not path.is_file():
+        return None
+    ensure_no_reparse_in_parents(path.parent)
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"安全攔截：檔案 {path.name} 超過大小上限（{size} bytes）。")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") -> None:
     """
-    透過同目錄隨機暫存檔 + os.replace() 進行原子寫入，
-    防止寫入中斷導致設定損毀，並降低 TOCTOU 競爭風險。
+    透過 O_CREAT|O_EXCL 獨佔建立同目錄隨機暫存檔 + fsync + os.replace() 原子寫入，
+    防止 CWE-377 暫存檔劫持、寫入中斷損毀與 TOCTOU 競爭風險。
     """
     if is_reparse_or_symlink(target_path):
         raise PermissionError(f"安全攔截：目標檔案不得為符號連結或連接點（{target_path}）。")
@@ -131,8 +198,15 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
 
     tmp_name = f".{target_path.name}.{secrets.token_hex(8)}.tmp"
     tmp_path = target_path.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    fd: Optional[int] = None
     try:
-        with tmp_path.open("w", encoding=encoding, newline="\n") as f:
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            fd = None
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
@@ -140,6 +214,11 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
             raise PermissionError(f"安全攔截：目標檔案在寫入期間變為符號連結（{target_path}）。")
         os.replace(tmp_path, target_path)
     finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path.exists() and not is_reparse_or_symlink(tmp_path):
             try:
                 tmp_path.unlink()
@@ -147,11 +226,51 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
                 pass
 
 
+class ArchiveJobLock:
+    """跨行程檔案鎖：避免背景排程（--run-once）與 GUI 手動打包同時寫入索引與壓縮檔。"""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.lock_path = data_dir / ".archiver.lock"
+        self._fh: Optional[Any] = None
+
+    def acquire(self) -> bool:
+        if is_reparse_or_symlink(self.lock_path):
+            raise PermissionError(f"安全攔截：鎖定檔不得為符號連結（{self.lock_path}）。")
+        ensure_no_reparse_in_parents(self.lock_path.parent)
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._fh = self.lock_path.open("a+b")
+            if sys.platform == "win32":
+                self._fh.seek(0)
+                msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            self.release()
+            return False
+
+    def release(self) -> None:
+        if self._fh is not None:
+            try:
+                if sys.platform == "win32":
+                    self._fh.seek(0)
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+
 def get_windows_system_exe(exe_name: str, sub_dir: str = "System32") -> str:
-    """
-    取得 Windows 系統內建執行檔的絕對路徑（防範 CWE-427 搜尋路徑劫持）。
-    sub_dir 可為 "System32" 或 ""（代表 C:\\Windows 根目錄，如 explorer.exe）。
-    """
+    """取得 Windows 系統內建執行檔的絕對路徑（防範 CWE-427 搜尋路徑劫持）。"""
     if sys.platform != "win32":
         return exe_name
 
@@ -167,14 +286,14 @@ def get_windows_system_exe(exe_name: str, sub_dir: str = "System32") -> str:
 
 
 def get_app_dir() -> Path:
-    """取得 .py 或 PyInstaller --onefile .exe 所在的真實資料夾。"""
+    """取得 .py 或封裝後 .exe 所在的真實資料夾。"""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
 def get_bootstrap_path() -> Path:
-    """儲存使用者自訂「程式資料夾路徑」的極小導向設定檔，避免在 EXE 旁產生雜檔。"""
+    """儲存使用者自訂「程式資料夾路徑」的導向設定檔。"""
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         return base / "ScreenshotAutoArchiver" / "bootstrap.json"
@@ -185,28 +304,40 @@ def load_saved_data_dir() -> Path:
     """讀取使用者設定的專屬資料夾；若尚未自訂，預設為程式旁的 ScreenshotArchiver_Data。"""
     default_dir = get_app_dir() / DEFAULT_DATA_FOLDER_NAME
     bootstrap = get_bootstrap_path()
-    if bootstrap.exists() and not is_reparse_or_symlink(bootstrap):
-        try:
-            data = json.loads(bootstrap.read_text(encoding="utf-8"))
+    try:
+        data = safe_read_json(bootstrap, max_bytes=MAX_CONFIG_BYTES)
+        if isinstance(data, dict):
             raw_dir = data.get("data_dir")
             if isinstance(raw_dir, str) and raw_dir.strip():
                 candidate = Path(raw_dir).expanduser()
-                if not is_reparse_or_symlink(candidate):
-                    return candidate
-        except Exception:
-            pass
+                assert_safe_work_dir(candidate, "程式紀錄與設定資料夾")
+                return candidate
+    except Exception:
+        pass
     return default_dir
 
 
 def save_bootstrap_data_dir(data_dir: Path) -> None:
     """將自訂的專屬資料夾路徑以原子寫入方式保存至本機導向設定檔。"""
-    if is_reparse_or_symlink(data_dir):
-        raise PermissionError(f"安全攔截：程式資料夾不得為符號連結或連接點（{data_dir}）。")
+    assert_safe_work_dir(data_dir, "程式紀錄與設定資料夾")
     bootstrap = get_bootstrap_path()
     atomic_write_text(
         bootstrap,
         json.dumps({"data_dir": str(data_dir.resolve())}, ensure_ascii=False, indent=2),
     )
+
+
+def safe_copy_file_if_missing(src: Path, dst: Path) -> None:
+    """安全遷移檔案：確認來源與目標皆非符號連結／連接點，且目標尚不存在。"""
+    if not src.exists() or not src.is_file() or is_reparse_or_symlink(src):
+        return
+    if dst.exists() or is_reparse_or_symlink(dst):
+        return
+    ensure_no_reparse_in_parents(dst.parent)
+    try:
+        shutil.copy2(src, dst)
+    except OSError:
+        pass
 
 
 @dataclass
@@ -216,9 +347,7 @@ class AppDataPaths:
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser()
-        if is_reparse_or_symlink(self.data_dir):
-            raise PermissionError(f"安全攔截：程式資料夾不得為符號連結或連接點（{self.data_dir}）。")
-        ensure_no_reparse_in_parents(self.data_dir)
+        assert_safe_work_dir(self.data_dir, "程式紀錄與設定資料夾")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = self.data_dir.resolve()
 
@@ -239,7 +368,6 @@ class AppDataPaths:
         return self.data_dir / "archiver.log"
 
     def migrate_legacy_v2_files_if_needed(self) -> None:
-        """若偵測到舊版 v2.1 散落於程式目錄的設定與紀錄檔，自動複製遷移至專屬資料夾。"""
         app_dir = get_app_dir()
         if app_dir.resolve() == self.data_dir:
             return
@@ -249,18 +377,13 @@ class AppDataPaths:
             (app_dir / "screenshot_archiver.log", self.log_path),
         ]
         for old_p, new_p in legacy_map:
-            if old_p.exists() and not is_reparse_or_symlink(old_p) and not new_p.exists():
-                try:
-                    shutil.copy2(old_p, new_p)
-                except OSError:
-                    pass
+            safe_copy_file_if_missing(old_p, new_p)
 
 
 def switch_data_dir(current_paths: AppDataPaths, new_dir: Path) -> AppDataPaths:
-    """切換或新建程式專屬資料夾，並自動遷移現有的設定、紀錄、去重索引與日誌。"""
+    """切換或新建程式專屬資料夾，並安全遷移現有的設定、紀錄、去重索引與日誌。"""
     target = Path(new_dir).expanduser()
-    if is_reparse_or_symlink(target):
-        raise PermissionError(f"安全攔截：目標資料夾不得為符號連結或連接點（{target}）。")
+    assert_safe_work_dir(target, "程式紀錄與設定資料夾")
     if target.exists() and not target.is_dir():
         raise NotADirectoryError(f"指定路徑不是資料夾：{target}")
 
@@ -273,36 +396,31 @@ def switch_data_dir(current_paths: AppDataPaths, new_dir: Path) -> AppDataPaths:
             (current_paths.log_path, new_paths.log_path),
         ]
         for src, dst in file_pairs:
-            if src.exists() and not is_reparse_or_symlink(src) and not dst.exists():
-                try:
-                    shutil.copy2(src, dst)
-                except OSError:
-                    pass
+            safe_copy_file_if_missing(src, dst)
 
     save_bootstrap_data_dir(new_paths.data_dir)
     return new_paths
 
 
 def is_path_within(child: Path, parent: Path) -> bool:
-    """嚴格檢查 child 解析後的真實路徑是否位於 parent 目錄之內（防範路徑穿越）。"""
+    """嚴格檢查 child 位於 parent 目錄內，且中間路徑鏈完全不含符號連結或 Junction。"""
     try:
         if is_reparse_or_symlink(child) or is_reparse_or_symlink(parent):
             return False
+        ensure_no_reparse_in_parents(child, stop_at=parent)
         child_resolved = child.resolve()
         parent_resolved = parent.resolve()
         return child_resolved.is_relative_to(parent_resolved) and child_resolved != parent_resolved
-    except (OSError, ValueError):
+    except (OSError, ValueError, PermissionError):
         return False
 
 
 def normalize_path_key(path: Path) -> str:
-    """正規化檔案路徑作為索引鍵（Windows 不區分大小寫）。"""
     resolved = str(path.resolve())
     return resolved.lower() if sys.platform == "win32" else resolved
 
 
 def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
-    """分塊計算檔案 SHA-256 雜湊，避免大型圖片佔用過多記憶體。"""
     hasher = hashlib.sha256()
     with file_path.open("rb") as f:
         while True:
@@ -314,7 +432,6 @@ def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 
 def validate_time_hhmm(value: str) -> str:
-    """嚴格驗證 24 小時制 HH:MM 格式，防範參數注入。"""
     text = value.strip()
     parts = text.split(":")
     if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
@@ -327,7 +444,6 @@ def validate_time_hhmm(value: str) -> str:
 
 
 def detect_default_screenshot_dir() -> str:
-    """自動偵測 Windows / 跨平台常見的截圖儲存資料夾。"""
     home = Path.home()
     candidates = [
         home / "Pictures" / "Screenshots",
@@ -383,20 +499,25 @@ class ArchiverConfig:
         self.include_subfolders = bool(self.include_subfolders)
         self.skip_already_archived = bool(self.skip_already_archived)
 
+    def validate_directories(self) -> None:
+        """驗證來源與輸出路徑皆合法且非系統核心目錄。"""
+        assert_safe_work_dir(Path(self.source_dir), "截圖來源資料夾")
+        assert_safe_work_dir(Path(self.output_dir), "ZIP 輸出資料夾")
+
     @classmethod
     def load(cls, path: Path) -> "ArchiverConfig":
-        if path.exists() and not is_reparse_or_symlink(path):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
-                    filtered = {k: v for k, v in data.items() if k in valid_keys}
-                    return cls(**filtered)
-            except Exception:
-                pass
+        try:
+            data = safe_read_json(path, max_bytes=MAX_CONFIG_BYTES)
+            if isinstance(data, dict):
+                valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
+                filtered = {k: v for k, v in data.items() if k in valid_keys}
+                return cls(**filtered)
+        except Exception:
+            pass
         return cls()
 
     def save(self, path: Path) -> None:
+        self.validate_directories()
         atomic_write_text(
             path,
             json.dumps(asdict(self), ensure_ascii=False, indent=2),
@@ -436,13 +557,7 @@ class HistoryRecord:
 
 
 class ArchivedIndex:
-    """
-    已打包圖片去重索引（含壓縮包存在性雙向驗證）：
-    1. 先以 (正規化路徑, 檔案大小, mtime_ns) 快速命中，或以 SHA-256 內容雜湊精準比對。
-    2. 命中已打包紀錄後，進一步檢查該圖片所屬的 ZIP 壓縮檔是否仍存在且完整有效：
-       - 若 ZIP 仍存在：判定為「已打包」，略過不重複壓縮。
-       - 若 ZIP 已被刪除或損毀：自動清除過期索引並放行重新打包。
-    """
+    """已打包圖片去重索引（含壓縮包存在性雙向驗證）。"""
 
     def __init__(
         self,
@@ -460,16 +575,15 @@ class ArchivedIndex:
 
     @classmethod
     def load(cls, path: Path, history_path: Optional[Path] = None) -> "ArchivedIndex":
-        if path.exists() and not is_reparse_or_symlink(path):
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    by_sha = raw.get("by_sha256", {})
-                    by_path = raw.get("by_path", {})
-                    if isinstance(by_sha, dict) and isinstance(by_path, dict):
-                        return cls(by_sha256=by_sha, by_path=by_path)
-            except Exception:
-                pass
+        try:
+            raw = safe_read_json(path, max_bytes=MAX_DATA_JSON_BYTES)
+            if isinstance(raw, dict):
+                by_sha = raw.get("by_sha256", {})
+                by_path = raw.get("by_path", {})
+                if isinstance(by_sha, dict) and isinstance(by_path, dict):
+                    return cls(by_sha256=by_sha, by_path=by_path)
+        except Exception:
+            pass
 
         index = cls()
         if not path.exists() and history_path and history_path.exists():
@@ -485,10 +599,7 @@ class ArchivedIndex:
             "by_sha256": self.by_sha256,
             "by_path": self.by_path,
         }
-        atomic_write_text(
-            path,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
+        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
         self._dirty = False
 
     def clear(self, path: Path) -> None:
@@ -498,7 +609,6 @@ class ArchivedIndex:
         self.save(path)
 
     def _is_single_zip_valid(self, zip_file: Path) -> bool:
-        """檢查單一 ZIP 實體檔案是否存在、非符號連結／連接點、非空檔且為有效 ZIP 格式。"""
         cache_key = str(zip_file)
         if cache_key in self._zip_valid_cache:
             return self._zip_valid_cache[cache_key]
@@ -524,21 +634,18 @@ class ArchivedIndex:
         entry: Dict[str, Any],
         output_dir: Optional[Path] = None,
     ) -> bool:
-        """驗證索引項目對應的 ZIP 壓縮包是否仍然存在。"""
         raw_zip_path = entry.get("zip_path")
         if isinstance(raw_zip_path, str) and raw_zip_path.strip():
             if self._is_single_zip_valid(Path(raw_zip_path)):
                 return True
-
         raw_zip_name = entry.get("zip_name")
         if output_dir and isinstance(raw_zip_name, str) and raw_zip_name.strip():
-            if self._is_single_zip_valid(output_dir / raw_zip_name):
+            candidate = output_dir / Path(raw_zip_name).name
+            if self._is_single_zip_valid(candidate):
                 return True
-
         return False
 
     def _remove_stale_digest(self, digest: str) -> None:
-        """移除已失效（ZIP 被刪除）的索引項目與對應路徑快取。"""
         if digest in self.by_sha256:
             del self.by_sha256[digest]
             self._dirty = True
@@ -551,7 +658,6 @@ class ArchivedIndex:
             self._dirty = True
 
     def prune_missing_zips(self, output_dir: Optional[Path] = None) -> int:
-        """清理所有對應 ZIP 已遭刪除的過期索引，回傳清理的圖片數量。"""
         self._zip_valid_cache.clear()
         stale_digests = [
             digest
@@ -599,10 +705,6 @@ class ArchivedIndex:
         file_path: Path,
         output_dir: Optional[Path] = None,
     ) -> Tuple[bool, str, int, int, bool]:
-        """
-        檢查檔案是否已打包過且其對應 ZIP 壓縮包仍然存在。
-        回傳 (是否已有效打包, sha256, file_size, mtime_ns, 是否因原ZIP被刪除而重新納入打包)。
-        """
         st = file_path.stat()
         size = st.st_size
         mtime_ns = st.st_mtime_ns
@@ -666,10 +768,8 @@ class ArchivedIndex:
 
 
 def load_history(path: Path) -> List[HistoryRecord]:
-    if not path.exists() or is_reparse_or_symlink(path):
-        return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = safe_read_json(path, max_bytes=MAX_DATA_JSON_BYTES)
         if not isinstance(raw, list):
             return []
         valid_keys = {f.name for f in HistoryRecord.__dataclass_fields__.values()}
@@ -700,7 +800,6 @@ def append_history(record: HistoryRecord, path: Path) -> List[HistoryRecord]:
 
 
 def setup_logger(log_path: Path) -> logging.Logger:
-    """設定並支援動態切換檔案日誌位置（拒絕符號連結與 Junction）。"""
     logger = logging.getLogger("ScreenshotAutoArchiver")
     logger.setLevel(logging.INFO)
     for handler in list(logger.handlers):
@@ -733,8 +832,15 @@ def format_size(num_bytes: int) -> str:
 
 
 def move_to_recycle_bin_windows(file_paths: List[Path]) -> Tuple[int, List[str]]:
-    """使用 Windows Shell API 將檔案安全移至資源回收桶，回傳 (成功數量, 錯誤清單)。"""
-    existing = [p for p in file_paths if p.exists() and not is_reparse_or_symlink(p)]
+    """使用 Windows Shell API 安全將單一實體檔案移至資源回收桶（強制非遞迴、僅限檔案）。"""
+    existing = [
+        p for p in file_paths
+        if p.exists()
+        and p.is_file()
+        and not is_reparse_or_symlink(p)
+        and "*" not in str(p)
+        and "?" not in str(p)
+    ]
     if not existing:
         return 0, []
 
@@ -742,39 +848,61 @@ def move_to_recycle_bin_windows(file_paths: List[Path]) -> Tuple[int, List[str]]
         raise RuntimeError("資源回收桶功能僅支援 Windows 系統。")
 
     class SHFILEOPSTRUCTW(ctypes.Structure):
+        if ctypes.sizeof(ctypes.c_void_p) == 4:
+            _pack_ = 1
         _fields_ = [
             ("hwnd", ctypes.c_void_p),
             ("wFunc", ctypes.c_uint),
             ("pFrom", ctypes.c_wchar_p),
             ("pTo", ctypes.c_wchar_p),
             ("fFlags", ctypes.c_uint16),
-            ("fAnyOperationsAborted", ctypes.c_int),  # Win32 BOOL 為 4-byte signed int
+            ("fAnyOperationsAborted", ctypes.c_int),
             ("hNameMappings", ctypes.c_void_p),
             ("lpszProgressTitle", ctypes.c_wchar_p),
         ]
 
     FO_DELETE = 0x0003
-    FOF_ALLOWUNDO = 0x0040
-    FOF_NOCONFIRMATION = 0x0010
     FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_FILESONLY = 0x0080
     FOF_NOERRORUI = 0x0400
+    FOF_NORECURSION = 0x1000
 
-    joined = "\0".join(str(p.resolve()) for p in existing) + "\0\0"
-    op = SHFILEOPSTRUCTW()
-    op.hwnd = None
-    op.wFunc = FO_DELETE
-    op.pFrom = joined
-    op.pTo = None
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    sh_file_op = shell32.SHFileOperationW
+    sh_file_op.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+    sh_file_op.restype = ctypes.c_int
 
-    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    if result != 0 or bool(op.fAnyOperationsAborted):
-        raise OSError(f"移至資源回收桶失敗（Windows 錯誤碼：{result}）")
+    moved_total = 0
+    errors: List[str] = []
+    batch_size = 50
+    for i in range(0, len(existing), batch_size):
+        batch = existing[i:i + batch_size]
+        joined = "\0".join(str(p.resolve()) for p in batch) + "\0\0"
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = FO_DELETE
+        op.pFrom = joined
+        op.pTo = None
+        op.fFlags = (
+            FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOF_FILESONLY
+            | FOF_NORECURSION
+        )
 
-    remaining = [str(p) for p in existing if p.exists()]
-    moved_count = len(existing) - len(remaining)
-    errors = [f"檔案仍存在（可能被其他程式鎖定）：{p}" for p in remaining]
-    return moved_count, errors
+        result = sh_file_op(ctypes.byref(op))
+        if result != 0 or bool(op.fAnyOperationsAborted):
+            raise OSError(f"移至資源回收桶失敗（Windows 錯誤碼：{result}）")
+
+        remaining = [str(p) for p in batch if p.exists()]
+        moved_total += len(batch) - len(remaining)
+        errors.extend(f"檔案仍存在（可能被其他程式鎖定）：{p}" for p in remaining)
+
+    return moved_total, errors
 
 
 def collect_screenshot_files(
@@ -783,11 +911,10 @@ def collect_screenshot_files(
     data_dir: Optional[Path] = None,
     include_subfolders: bool = False,
 ) -> List[Path]:
-    """收集來源資料夾中的所有圖片原檔：拒絕符號連結與 Junction、限定來源邊界並排除輸出與程式資料夾。"""
+    """收集來源資料夾中的所有圖片原檔：全路徑鏈檢驗、封鎖系統目錄並排除輸出與程式資料夾。"""
+    assert_safe_work_dir(source_dir, "截圖來源資料夾")
     if not source_dir.exists() or not source_dir.is_dir():
         raise FileNotFoundError(f"找不到截圖來源資料夾：{source_dir}")
-    if is_reparse_or_symlink(source_dir):
-        raise PermissionError(f"安全攔截：截圖來源資料夾不得為符號連結或連接點（{source_dir}）。")
 
     resolved_source = source_dir.resolve()
     excluded_dirs = [output_dir.resolve()]
@@ -795,8 +922,12 @@ def collect_screenshot_files(
         excluded_dirs.append(data_dir.resolve())
 
     def is_excluded(path: Path) -> bool:
+        try:
+            rp = path.resolve()
+        except OSError:
+            return True
         for ex in excluded_dirs:
-            if path.resolve() == ex or is_path_within(path, ex):
+            if rp == ex or is_path_within(path, ex):
                 return True
         return False
 
@@ -840,7 +971,6 @@ def collect_screenshot_files(
 
 
 def build_unique_zip_path(output_dir: Path, start_date: str, end_date: str) -> Path:
-    """依開始日期到結束日期建立不重複的 ZIP 檔名。"""
     base_name = f"{start_date}_to_{end_date}"
     candidate = output_dir / f"{base_name}.zip"
     counter = 2
@@ -851,7 +981,6 @@ def build_unique_zip_path(output_dir: Path, start_date: str, end_date: str) -> P
 
 
 def verify_zip_integrity(zip_path: Path, expected_count: Optional[int] = None) -> Tuple[bool, str]:
-    """驗證 ZIP 檔案是否存在、非符號連結／連接點、可正常開啟且 CRC 校驗無損。"""
     if not zip_path.exists() or is_reparse_or_symlink(zip_path):
         return False, f"找不到有效的 ZIP 檔案：{zip_path}"
     if zip_path.suffix.lower() != ".zip":
@@ -872,13 +1001,19 @@ def verify_zip_integrity(zip_path: Path, expected_count: Optional[int] = None) -
 def validate_cleanup_targets(
     file_entries: List[Dict[str, Any]],
     allowed_source_dir: Path,
+    verify_sha256: bool = True,
 ) -> Tuple[List[Path], List[str]]:
-    """安全驗證待清理的檔案清單（防範 history.json 遭竄改導致誤刪非圖片或目錄外檔案）。"""
+    """安全驗證待清理檔案清單（路徑邊界 + 副檔名白名單 + 系統目錄阻擋 + 雜湊防竄改）。"""
     safe_paths: List[Path] = []
     rejected: List[str] = []
 
-    if not allowed_source_dir.exists() or is_reparse_or_symlink(allowed_source_dir):
-        return [], [f"來源資料夾無效或為符號連結／連接點：{allowed_source_dir}"]
+    try:
+        assert_safe_work_dir(allowed_source_dir, "截圖來源資料夾")
+    except PermissionError as exc:
+        return [], [str(exc)]
+
+    if not allowed_source_dir.exists() or not allowed_source_dir.is_dir():
+        return [], [f"來源資料夾不存在或無效：{allowed_source_dir}"]
 
     for entry in file_entries:
         raw_path = entry.get("path")
@@ -887,8 +1022,8 @@ def validate_cleanup_targets(
         p = Path(raw_path)
         if not p.exists():
             continue
-        if is_reparse_or_symlink(p):
-            rejected.append(f"已略過符號連結／連接點：{p}")
+        if is_reparse_or_symlink(p) or not p.is_file():
+            rejected.append(f"已略過符號連結／非實體檔案：{p}")
             continue
         if p.suffix.lower() not in IMAGE_EXTENSIONS:
             rejected.append(f"已略過非圖片檔案：{p}")
@@ -896,6 +1031,16 @@ def validate_cleanup_targets(
         if not is_path_within(p, allowed_source_dir):
             rejected.append(f"安全攔截（路徑超出截圖資料夾範圍）：{p}")
             continue
+        expected_hash = entry.get("sha256")
+        if verify_sha256 and isinstance(expected_hash, str) and len(expected_hash) == 64:
+            try:
+                actual_hash = compute_file_sha256(p)
+                if actual_hash != expected_hash:
+                    rejected.append(f"安全攔截（檔案內容已異動，與打包時雜湊不符）：{p.name}")
+                    continue
+            except OSError as exc:
+                rejected.append(f"無法校驗檔案雜湊 {p.name}：{exc}")
+                continue
         safe_paths.append(p)
 
     return safe_paths, rejected
@@ -906,7 +1051,6 @@ def recycle_record_files(
     history_path: Path,
     recycle_fn: Callable[[List[Path]], Tuple[int, List[str]]] = move_to_recycle_bin_windows,
 ) -> Tuple[bool, str, Optional[HistoryRecord]]:
-    """依歷史紀錄 ID，經安全邊界驗證後將該批次原檔全數移至資源回收桶並更新狀態。"""
     records = load_history(history_path)
     target = next((r for r in records if r.record_id == record_id), None)
     if target is None:
@@ -919,10 +1063,10 @@ def recycle_record_files(
         return False, f"找不到有效的對應壓縮包（{target.zip_path}），為保護資料已取消移至回收桶。", target
 
     allowed_source = Path(target.source_dir).expanduser()
-    safe_paths, rejected = validate_cleanup_targets(target.files, allowed_source)
+    safe_paths, rejected = validate_cleanup_targets(target.files, allowed_source, verify_sha256=True)
 
     if rejected:
-        warn_text = "偵測到不合安全規則的路徑，已攔截並取消清理：\n" + "\n".join(rejected)
+        warn_text = "偵測到不合安全規則或內容已異動的檔案，已攔截並取消清理：\n" + "\n".join(rejected)
         target.error_message = warn_text
         save_history(records, history_path)
         return False, warn_text, target
@@ -960,7 +1104,7 @@ def run_archive_job(
     logger: Optional[logging.Logger] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> HistoryRecord:
-    """執行一次完整的截圖掃描、去重過濾（含原ZIP存在檢查）、日期範圍壓縮、驗證與索引更新。"""
+    """執行一次完整的截圖掃描、去重過濾、日期範圍壓縮、驗證與索引更新（含跨行程鎖定）。"""
     def emit(msg: str, level: str = "info") -> None:
         if logger:
             getattr(logger, level, logger.info)(msg)
@@ -970,175 +1114,262 @@ def run_archive_job(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     source_dir = Path(config.source_dir).expanduser()
     output_dir = Path(config.output_dir).expanduser()
-    record_id = uuid.uuid4().hex[:12]
+    record_id = secrets.token_hex(6)
+
+    job_lock = ArchiveJobLock(data_paths.data_dir)
+    if not job_lock.acquire():
+        msg = "偵測到另一個打包工作正在進行中，已略過本次執行以防止資料衝突。"
+        emit(msg, level="warning")
+        return HistoryRecord(
+            record_id=record_id,
+            timestamp=now_str,
+            status="略過",
+            source_dir=str(source_dir),
+            cleanup_status="無須清理",
+            error_message=msg,
+        )
 
     try:
-        emit(f"開始掃描截圖資料夾：{source_dir}")
-        if is_reparse_or_symlink(output_dir):
-            raise PermissionError(f"安全攔截：輸出資料夾不得為符號連結或連接點（{output_dir}）。")
-        ensure_no_reparse_in_parents(output_dir)
-        all_files = collect_screenshot_files(
-            source_dir=source_dir,
-            output_dir=output_dir,
-            data_dir=data_paths.data_dir,
-            include_subfolders=config.include_subfolders,
-        )
-    except Exception as exc:
-        err_msg = f"掃描來源資料夾失敗：{exc}"
-        emit(err_msg, level="error")
-        rec = HistoryRecord(
-            record_id=record_id,
-            timestamp=now_str,
-            status="失敗",
-            source_dir=str(source_dir),
-            cleanup_status="無須清理",
-            error_message=err_msg,
-        )
-        append_history(rec, data_paths.history_path)
-        return rec
-
-    if not all_files:
-        emit("資料夾內目前沒有截圖圖片，略過本次壓縮。")
-        rec = HistoryRecord(
-            record_id=record_id,
-            timestamp=now_str,
-            status="略過",
-            source_dir=str(source_dir),
-            cleanup_status="無須清理",
-        )
-        append_history(rec, data_paths.history_path)
-        return rec
-
-    index = ArchivedIndex.load(data_paths.index_path, history_path=data_paths.history_path)
-    files_to_pack: List[Tuple[Path, str, int, int]] = []
-    skipped_count = 0
-    requeued_count = 0
-
-    for f in all_files:
         try:
-            if config.skip_already_archived:
-                already_done, digest, size, mtime_ns, was_requeued = index.check_file(
-                    f, output_dir=output_dir
-                )
-                if already_done:
-                    skipped_count += 1
-                    continue
-                if was_requeued:
-                    requeued_count += 1
-                files_to_pack.append((f, digest, size, mtime_ns))
-            else:
-                st = f.stat()
-                digest = compute_file_sha256(f)
-                files_to_pack.append((f, digest, st.st_size, st.st_mtime_ns))
-        except OSError as exc:
-            emit(f"無法讀取檔案 {f.name}，已略過：{exc}", level="warning")
+            emit(f"開始掃描截圖資料夾：{source_dir}")
+            config.validate_directories()
+            all_files = collect_screenshot_files(
+                source_dir=source_dir,
+                output_dir=output_dir,
+                data_dir=data_paths.data_dir,
+                include_subfolders=config.include_subfolders,
+            )
+        except Exception as exc:
+            err_msg = f"掃描來源資料夾失敗：{exc}"
+            emit(err_msg, level="error")
+            rec = HistoryRecord(
+                record_id=record_id,
+                timestamp=now_str,
+                status="失敗",
+                source_dir=str(source_dir),
+                cleanup_status="無須清理",
+                error_message=err_msg,
+            )
+            append_history(rec, data_paths.history_path)
+            return rec
 
-    if requeued_count > 0:
-        emit(
-            f"偵測到 {requeued_count} 張圖片原本對應的 ZIP 壓縮包已不存在，已自動重新納入本次打包清單。"
-        )
+        if not all_files:
+            emit("資料夾內目前沒有截圖圖片，略過本次壓縮。")
+            rec = HistoryRecord(
+                record_id=record_id,
+                timestamp=now_str,
+                status="略過",
+                source_dir=str(source_dir),
+                cleanup_status="無須清理",
+            )
+            append_history(rec, data_paths.history_path)
+            return rec
 
-    if not files_to_pack:
-        msg = f"資料夾內共 {skipped_count} 張圖片皆已打包過（且對應壓縮包皆存在），沒有新截圖，略過本次壓縮。"
-        emit(msg)
-        if index._dirty:
-            index.save(data_paths.index_path)
-        rec = HistoryRecord(
-            record_id=record_id,
-            timestamp=now_str,
-            status="略過",
-            source_dir=str(source_dir.resolve()),
-            skipped_count=skipped_count,
-            cleanup_status="無須清理",
-        )
-        append_history(rec, data_paths.history_path)
-        return rec
+        index = ArchivedIndex.load(data_paths.index_path, history_path=data_paths.history_path)
+        files_to_pack: List[Tuple[Path, str, int, int]] = []
+        skipped_count = 0
+        requeued_count = 0
 
-    packed_info: List[Dict[str, Any]] = []
-    mtimes: List[float] = []
-    original_bytes = 0
-    resolved_source = source_dir.resolve()
-    files_only: List[Path] = []
+        for f in all_files:
+            try:
+                if config.skip_already_archived:
+                    already_done, digest, size, mtime_ns, was_requeued = index.check_file(
+                        f, output_dir=output_dir
+                    )
+                    if already_done:
+                        skipped_count += 1
+                        continue
+                    if was_requeued:
+                        requeued_count += 1
+                    files_to_pack.append((f, digest, size, mtime_ns))
+                else:
+                    st = f.stat()
+                    digest = compute_file_sha256(f)
+                    files_to_pack.append((f, digest, st.st_size, st.st_mtime_ns))
+            except OSError as exc:
+                emit(f"無法讀取檔案 {f.name}，已略過：{exc}", level="warning")
 
-    for f, digest, size, mtime_ns in files_to_pack:
-        mtime_sec = mtime_ns / 1_000_000_000
-        mtimes.append(mtime_sec)
-        original_bytes += size
-        files_only.append(f)
-        packed_info.append(
-            asdict(
-                PackedFileInfo(
-                    name=str(f.relative_to(resolved_source)),
-                    path=str(f.resolve()),
-                    size=size,
-                    mtime=datetime.fromtimestamp(mtime_sec).strftime("%Y-%m-%d %H:%M:%S"),
-                    sha256=digest,
+        if requeued_count > 0:
+            emit(
+                f"偵測到 {requeued_count} 張圖片原本對應的 ZIP 壓縮包已不存在，已自動重新納入本次打包清單。"
+            )
+
+        if not files_to_pack:
+            msg = f"資料夾內共 {skipped_count} 張圖片皆已打包過（且對應壓縮包皆存在），沒有新截圖，略過本次壓縮。"
+            emit(msg)
+            if index._dirty:
+                index.save(data_paths.index_path)
+            rec = HistoryRecord(
+                record_id=record_id,
+                timestamp=now_str,
+                status="略過",
+                source_dir=str(source_dir.resolve()),
+                skipped_count=skipped_count,
+                cleanup_status="無須清理",
+            )
+            append_history(rec, data_paths.history_path)
+            return rec
+
+        packed_info: List[Dict[str, Any]] = []
+        mtimes: List[float] = []
+        original_bytes = 0
+        resolved_source = source_dir.resolve()
+        files_only: List[Path] = []
+
+        for f, digest, size, mtime_ns in files_to_pack:
+            mtime_sec = mtime_ns / 1_000_000_000
+            mtimes.append(mtime_sec)
+            original_bytes += size
+            files_only.append(f)
+            packed_info.append(
+                asdict(
+                    PackedFileInfo(
+                        name=str(f.relative_to(resolved_source)),
+                        path=str(f.resolve()),
+                        size=size,
+                        mtime=datetime.fromtimestamp(mtime_sec).strftime("%Y-%m-%d %H:%M:%S"),
+                        sha256=digest,
+                    )
                 )
             )
+
+        start_date = datetime.fromtimestamp(min(mtimes)).strftime("%Y-%m-%d")
+        end_date = datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target_zip = build_unique_zip_path(output_dir, start_date, end_date)
+        temp_zip = output_dir / f".{target_zip.stem}.{secrets.token_hex(8)}.zip.tmp"
+
+        notes: List[str] = []
+        if skipped_count:
+            notes.append(f"已略過 {skipped_count} 張已打包圖片")
+        if requeued_count:
+            notes.append(f"含 {requeued_count} 張因原壓縮包被刪除而重打包")
+        note_str = f"（{'；'.join(notes)}）" if notes else ""
+
+        emit(
+            f"準備打包 {len(files_only)} 張截圖{note_str}｜"
+            f"範圍：{start_date} 至 {end_date}｜原始大小：{format_size(original_bytes)}，開始壓縮..."
         )
 
-    start_date = datetime.fromtimestamp(min(mtimes)).strftime("%Y-%m-%d")
-    end_date = datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d")
+        try:
+            if is_reparse_or_symlink(temp_zip) or is_reparse_or_symlink(target_zip):
+                raise PermissionError("安全攔截：輸出目標檔案不得為符號連結或連接點。")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    target_zip = build_unique_zip_path(output_dir, start_date, end_date)
-    # 使用隨機高熵名稱建立暫存壓縮檔，防止可預測檔名攻擊
-    temp_zip = output_dir / f".{target_zip.stem}.{secrets.token_hex(8)}.zip.tmp"
+            comp_level = max(0, min(9, int(config.compression_level)))
+            with zipfile.ZipFile(
+                temp_zip,
+                mode="x",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=comp_level,
+            ) as zf:
+                for file_path in files_only:
+                    if is_reparse_or_symlink(file_path):
+                        raise PermissionError(f"安全攔截：壓縮期間偵測到符號連結（{file_path}）。")
+                    arcname = file_path.relative_to(resolved_source)
+                    zf.write(file_path, arcname=arcname)
 
-    notes: List[str] = []
-    if skipped_count:
-        notes.append(f"已略過 {skipped_count} 張已打包圖片")
-    if requeued_count:
-        notes.append(f"含 {requeued_count} 張因原壓縮包被刪除而重打包")
-    note_str = f"（{'；'.join(notes)}）" if notes else ""
+            with zipfile.ZipFile(temp_zip, mode="r") as zf:
+                bad_file = zf.testzip()
+                if bad_file is not None:
+                    raise zipfile.BadZipFile(f"ZIP 完整性驗證失敗，損毀檔案：{bad_file}")
+                if len(zf.namelist()) != len(files_only):
+                    raise RuntimeError(
+                        f"ZIP 檔案數量不符（預期 {len(files_only)}，實際 {len(zf.namelist())}）"
+                    )
 
-    emit(
-        f"準備打包 {len(files_only)} 張截圖{note_str}｜"
-        f"範圍：{start_date} 至 {end_date}｜原始大小：{format_size(original_bytes)}，開始壓縮..."
-    )
+            os.replace(temp_zip, target_zip)
+            zip_bytes = target_zip.stat().st_size
+        except Exception as exc:
+            if temp_zip.exists() and not is_reparse_or_symlink(temp_zip):
+                try:
+                    temp_zip.unlink()
+                except OSError:
+                    pass
+            if index._dirty:
+                index.save(data_paths.index_path)
+            err_msg = f"壓縮或驗證失敗，已保留所有原檔：{exc}"
+            emit(err_msg, level="error")
+            rec = HistoryRecord(
+                record_id=record_id,
+                timestamp=now_str,
+                status="失敗",
+                source_dir=str(resolved_source),
+                zip_name=target_zip.name,
+                zip_path=str(target_zip),
+                start_date=start_date,
+                end_date=end_date,
+                file_count=len(files_only),
+                skipped_count=skipped_count,
+                requeued_count=requeued_count,
+                original_bytes=original_bytes,
+                cleanup_status="無須清理",
+                error_message=err_msg,
+                files=packed_info,
+            )
+            append_history(rec, data_paths.history_path)
+            return rec
 
-    try:
-        if is_reparse_or_symlink(temp_zip) or is_reparse_or_symlink(target_zip):
-            raise PermissionError("安全攔截：輸出目標檔案不得為符號連結或連接點。")
+        for f, digest, size, mtime_ns in files_to_pack:
+            index.mark_archived(
+                file_path=f,
+                sha256=digest,
+                size=size,
+                mtime_ns=mtime_ns,
+                zip_path=target_zip,
+                record_id=record_id,
+                archived_at=now_str,
+            )
+        index.save(data_paths.index_path)
 
-        comp_level = max(0, min(9, int(config.compression_level)))
-        with zipfile.ZipFile(
-            temp_zip,
-            mode="w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=comp_level,
-        ) as zf:
+        cleanup_status = "待確認清理"
+        cleanup_errors: List[str] = []
+        cleaned_at = ""
+
+        if config.delete_mode == "manual_review":
+            cleanup_status = "待確認清理"
+        elif config.delete_mode == "keep":
+            cleanup_status = "保留原檔"
+        elif config.delete_mode == "delete":
+            deleted = 0
             for file_path in files_only:
-                if is_reparse_or_symlink(file_path):
-                    raise PermissionError(f"安全攔截：壓縮期間偵測到符號連結（{file_path}）。")
-                arcname = file_path.relative_to(resolved_source)
-                zf.write(file_path, arcname=arcname)
-
-        with zipfile.ZipFile(temp_zip, mode="r") as zf:
-            bad_file = zf.testzip()
-            if bad_file is not None:
-                raise zipfile.BadZipFile(f"ZIP 完整性驗證失敗，損毀檔案：{bad_file}")
-            if len(zf.namelist()) != len(files_only):
-                raise RuntimeError(
-                    f"ZIP 檔案數量不符（預期 {len(files_only)}，實際 {len(zf.namelist())}）"
-                )
-
-        os.replace(temp_zip, target_zip)
-        zip_bytes = target_zip.stat().st_size
-    except Exception as exc:
-        if temp_zip.exists() and not is_reparse_or_symlink(temp_zip):
+                if is_reparse_or_symlink(file_path) or not is_path_within(file_path, resolved_source):
+                    cleanup_errors.append(f"安全攔截，未刪除：{file_path.name}")
+                    continue
+                try:
+                    file_path.unlink()
+                    deleted += 1
+                except OSError as exc:
+                    cleanup_errors.append(f"無法刪除 {file_path.name}：{exc}")
+            cleanup_status = (
+                "已永久刪除" if not cleanup_errors else f"部分已刪除 ({deleted}/{len(files_only)})"
+            )
+            cleaned_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        elif config.delete_mode == "recycle":
             try:
-                temp_zip.unlink()
-            except OSError:
-                pass
-        if index._dirty:
-            index.save(data_paths.index_path)
-        err_msg = f"壓縮或驗證失敗，已保留所有原檔：{exc}"
-        emit(err_msg, level="error")
+                moved, errs = move_to_recycle_bin_windows(files_only)
+                cleanup_errors.extend(errs)
+                cleanup_status = (
+                    "已移至資源回收桶"
+                    if not cleanup_errors
+                    else f"部分已移至回收桶 ({moved}/{len(files_only)})"
+                )
+                cleaned_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            except Exception as exc:
+                cleanup_errors.append(f"自動移至資源回收桶失敗：{exc}")
+                cleanup_status = "待確認清理"
+
+        saved_bytes = max(0, original_bytes - zip_bytes)
+        saved_percent = (saved_bytes / original_bytes * 100.0) if original_bytes > 0 else 0.0
+
+        config.last_run_at = now_str
+        config.last_zip_path = str(target_zip)
+        config.save(data_paths.config_path)
+
         rec = HistoryRecord(
             record_id=record_id,
             timestamp=now_str,
-            status="失敗",
+            status="成功",
             source_dir=str(resolved_source),
             zip_name=target_zip.name,
             zip_path=str(target_zip),
@@ -1148,101 +1379,27 @@ def run_archive_job(
             skipped_count=skipped_count,
             requeued_count=requeued_count,
             original_bytes=original_bytes,
-            cleanup_status="無須清理",
-            error_message=err_msg,
+            zip_bytes=zip_bytes,
+            saved_bytes=saved_bytes,
+            saved_percent=round(saved_percent, 1),
+            cleanup_status=cleanup_status,
+            cleaned_at=cleaned_at,
+            error_message="\n".join(cleanup_errors),
             files=packed_info,
         )
         append_history(rec, data_paths.history_path)
+
+        summary = (
+            f"打包完成！{target_zip.name}｜本次打包 {len(files_only)} 張{note_str}"
+            + f"｜{format_size(original_bytes)} → {format_size(zip_bytes)}"
+            + f"（節省 {format_size(saved_bytes)} / {saved_percent:.1f}%）｜狀態：{cleanup_status}"
+        )
+        emit(summary)
+        if cleanup_errors:
+            emit("清理原檔時發生部分警告：" + "; ".join(cleanup_errors), level="warning")
         return rec
-
-    for f, digest, size, mtime_ns in files_to_pack:
-        index.mark_archived(
-            file_path=f,
-            sha256=digest,
-            size=size,
-            mtime_ns=mtime_ns,
-            zip_path=target_zip,
-            record_id=record_id,
-            archived_at=now_str,
-        )
-    index.save(data_paths.index_path)
-
-    cleanup_status = "待確認清理"
-    cleanup_errors: List[str] = []
-    cleaned_at = ""
-
-    if config.delete_mode == "manual_review":
-        cleanup_status = "待確認清理"
-    elif config.delete_mode == "keep":
-        cleanup_status = "保留原檔"
-    elif config.delete_mode == "delete":
-        deleted = 0
-        for file_path in files_only:
-            if is_reparse_or_symlink(file_path) or not is_path_within(file_path, resolved_source):
-                cleanup_errors.append(f"安全攔截，未刪除：{file_path.name}")
-                continue
-            try:
-                file_path.unlink()
-                deleted += 1
-            except OSError as exc:
-                cleanup_errors.append(f"無法刪除 {file_path.name}：{exc}")
-        cleanup_status = (
-            "已永久刪除" if not cleanup_errors else f"部分已刪除 ({deleted}/{len(files_only)})"
-        )
-        cleaned_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    elif config.delete_mode == "recycle":
-        try:
-            moved, errs = move_to_recycle_bin_windows(files_only)
-            cleanup_errors.extend(errs)
-            cleanup_status = (
-                "已移至資源回收桶"
-                if not cleanup_errors
-                else f"部分已移至回收桶 ({moved}/{len(files_only)})"
-            )
-            cleaned_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        except Exception as exc:
-            cleanup_errors.append(f"自動移至資源回收桶失敗：{exc}")
-            cleanup_status = "待確認清理"
-
-    saved_bytes = max(0, original_bytes - zip_bytes)
-    saved_percent = (saved_bytes / original_bytes * 100.0) if original_bytes > 0 else 0.0
-
-    config.last_run_at = now_str
-    config.last_zip_path = str(target_zip)
-    config.save(data_paths.config_path)
-
-    rec = HistoryRecord(
-        record_id=record_id,
-        timestamp=now_str,
-        status="成功",
-        source_dir=str(resolved_source),
-        zip_name=target_zip.name,
-        zip_path=str(target_zip),
-        start_date=start_date,
-        end_date=end_date,
-        file_count=len(files_only),
-        skipped_count=skipped_count,
-        requeued_count=requeued_count,
-        original_bytes=original_bytes,
-        zip_bytes=zip_bytes,
-        saved_bytes=saved_bytes,
-        saved_percent=round(saved_percent, 1),
-        cleanup_status=cleanup_status,
-        cleaned_at=cleaned_at,
-        error_message="\n".join(cleanup_errors),
-        files=packed_info,
-    )
-    append_history(rec, data_paths.history_path)
-
-    summary = (
-        f"打包完成！{target_zip.name}｜本次打包 {len(files_only)} 張{note_str}"
-        + f"｜{format_size(original_bytes)} → {format_size(zip_bytes)}"
-        + f"（節省 {format_size(saved_bytes)} / {saved_percent:.1f}%）｜狀態：{cleanup_status}"
-    )
-    emit(summary)
-    if cleanup_errors:
-        emit("清理原檔時發生部分警告：" + "; ".join(cleanup_errors), level="warning")
-    return rec
+    finally:
+        job_lock.release()
 
 
 def compute_next_run_time(config: ArchiverConfig, now: Optional[datetime] = None) -> datetime:
@@ -1267,22 +1424,19 @@ def compute_next_run_time(config: ArchiverConfig, now: Optional[datetime] = None
 
 
 def _sanitize_cli_path_arg(path: Path) -> str:
-    """驗證並正規化要放入工作排程器指令列的路徑（拒絕引號、環境變數符 % 及尾端反斜線跳脫）。"""
+    """驗證並正規化要放入工作排程器指令列的路徑（嚴格阻擋特殊字元與根目錄）。"""
     resolved_str = str(path.resolve())
-    if '"' in resolved_str or "%" in resolved_str or "\n" in resolved_str or "\r" in resolved_str:
-        raise ValueError("路徑包含不安全或可能觸發命令列變數展開的字元（\" 或 %）。")
-    # 防止磁碟根目錄或尾端反斜線在 Windows 命令列跳脫結束引號（例如 "D:\" -> \"）
+    if any(ch in UNSAFE_CLI_CHARS for ch in resolved_str):
+        raise ValueError("路徑包含不安全的命令列控制字元（如 \" % & | < > ^ ; !）。")
     if len(resolved_str) > 3 and resolved_str.endswith("\\"):
         resolved_str = resolved_str.rstrip("\\")
     elif len(resolved_str) == 3 and resolved_str.endswith(":\\"):
-        raise ValueError("程式資料夾不得直接設為磁碟根目錄（例如 C:\\ 或 D:\\），請建立子資料夾。")
+        raise ValueError("路徑不得直接設為磁碟根目錄（例如 C:\\ 或 D:\\），請建立子資料夾。")
     return resolved_str
 
 
 def get_task_command(data_dir: Path) -> str:
-    """回傳給 Windows 工作排程器呼叫的完整指令（完整相容 .exe 與 .py，並防護命令列跳脫）。"""
     data_dir_str = _sanitize_cli_path_arg(data_dir)
-
     if getattr(sys, "frozen", False):
         exe_str = _sanitize_cli_path_arg(Path(sys.executable))
         full_cmd = f'"{exe_str}" --run-once --data-dir "{data_dir_str}"'
@@ -1302,7 +1456,6 @@ def get_task_command(data_dir: Path) -> str:
 
 
 def build_schtasks_args(config: ArchiverConfig, data_dir: Path) -> List[str]:
-    """建構經嚴格驗證的 schtasks 參數陣列（使用系統絕對路徑、禁用 shell=True、最小權限執行）。"""
     schtasks_exe = get_windows_system_exe("schtasks.exe", "System32")
     task_cmd = get_task_command(data_dir)
     cmd = [schtasks_exe, "/Create", "/F", "/TN", TASK_NAME, "/TR", task_cmd]
@@ -1339,7 +1492,6 @@ def _subprocess_no_window_kwargs() -> Dict[str, Any]:
 def register_windows_task(config: ArchiverConfig, data_dir: Path) -> Tuple[bool, str]:
     if sys.platform != "win32":
         return False, "一鍵註冊工作排程僅支援 Windows 系統。"
-
     try:
         cmd = build_schtasks_args(config, data_dir)
     except (ValueError, FileNotFoundError) as exc:
@@ -1362,7 +1514,6 @@ def register_windows_task(config: ArchiverConfig, data_dir: Path) -> Tuple[bool,
 def remove_windows_task() -> Tuple[bool, str]:
     if sys.platform != "win32":
         return False, "此功能僅支援 Windows 系統。"
-
     try:
         schtasks_exe = get_windows_system_exe("schtasks.exe", "System32")
     except FileNotFoundError as exc:
@@ -1383,13 +1534,16 @@ def remove_windows_task() -> Tuple[bool, str]:
 
 
 def open_zip_in_file_explorer(zip_path: Path) -> None:
-    """僅允許透過系統絕對路徑的檔案總管選取已存在的 .zip 檔案，絕不直接執行任意檔案。"""
     if not zip_path.exists() or is_reparse_or_symlink(zip_path) or zip_path.suffix.lower() != ".zip":
         raise ValueError(f"安全攔截：僅允許開啟有效的 .zip 檔案位置（{zip_path}）。")
     resolved = zip_path.resolve()
     if sys.platform == "win32":
         explorer_exe = get_windows_system_exe("explorer.exe", "")
-        subprocess.Popen([explorer_exe, "/select,", str(resolved)], shell=False)
+        resolved_str = str(resolved)
+        if "," in resolved_str:
+            subprocess.Popen([explorer_exe, str(resolved.parent)], shell=False)
+        else:
+            subprocess.Popen([explorer_exe, f"/select,{resolved_str}"], shell=False)
     elif sys.platform == "darwin":
         subprocess.Popen(["/usr/bin/open", "-R", str(resolved)], shell=False)
     else:
@@ -1397,7 +1551,6 @@ def open_zip_in_file_explorer(zip_path: Path) -> None:
 
 
 def open_folder_in_explorer(folder_path: Path) -> None:
-    """安全開啟指定的實體資料夾（拒絕符號連結與連接點，使用系統絕對路徑）。"""
     if not folder_path.exists() or not folder_path.is_dir() or is_reparse_or_symlink(folder_path):
         raise ValueError(f"無法開啟無效資料夾：{folder_path}")
     resolved = folder_path.resolve()
@@ -1420,7 +1573,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
     config = ArchiverConfig.load(data_paths.config_path)
 
     root = tk.Tk()
-    root.title("截圖自動壓縮歸檔工具 v3.2 (Screenshot Auto Archiver)")
+    root.title("截圖自動壓縮歸檔工具 v3.3 (Screenshot Auto Archiver)")
     root.geometry("950x760")
     root.minsize(850, 680)
 
@@ -1439,7 +1592,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
     delete_mode_var = tk.StringVar(value=config.delete_mode)
     include_sub_var = tk.BooleanVar(value=config.include_subfolders)
     skip_archived_var = tk.BooleanVar(value=config.skip_already_archived)
-    status_var = tk.StringVar(value="背景計時器：未啟動（純離線本機執行，零網路權限需求）")
+    status_var = tk.StringVar(value="背景計時器：未啟動（純離線本機執行，實體零網路模組）")
 
     unit_display_map = {"minutes": "分鐘", "hours": "小時", "days": "天"}
     unit_reverse_map = {v: k for k, v in unit_display_map.items()}
@@ -1477,7 +1630,8 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
         if not raw_dir:
             raise ValueError("程式紀錄與設定資料夾不得為空白。")
         target = Path(raw_dir).expanduser()
-        if target.exists() and not is_reparse_or_symlink(target) and target.resolve() == data_paths.data_dir:
+        assert_safe_work_dir(target, "程式紀錄與設定資料夾")
+        if target.exists() and target.resolve() == data_paths.data_dir:
             return False
 
         new_paths = switch_data_dir(data_paths, target)
@@ -1495,7 +1649,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
 
         daily_time = validate_time_hhmm(daily_time_var.get())
 
-        return ArchiverConfig(
+        cfg = ArchiverConfig(
             source_dir=source_var.get().strip(),
             output_dir=output_var.get().strip(),
             schedule_mode=schedule_mode_var.get(),
@@ -1509,6 +1663,8 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
             last_run_at=config.last_run_at,
             last_zip_path=config.last_zip_path,
         )
+        cfg.validate_directories()
+        return cfg
 
     def save_settings(silent: bool = False) -> Optional[ArchiverConfig]:
         nonlocal config
@@ -1575,7 +1731,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
 
     ttk.Label(
         folder_frame,
-        text="（可直接輸入新資料夾路徑，儲存時會自動建立並將 config / history / 去重索引 / log 全部集中放入）",
+        text="（可直接輸入新資料夾路徑，儲存時會自動建立；系統安全機制會封鎖磁碟根目錄與 Windows 核心目錄）",
         foreground="#555555",
     ).grid(row=3, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 4))
 
@@ -1908,11 +2064,11 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
             return
 
         allowed_source = Path(rec.source_dir).expanduser()
-        safe_files, rejected = validate_cleanup_targets(rec.files, allowed_source)
+        safe_files, rejected = validate_cleanup_targets(rec.files, allowed_source, verify_sha256=True)
         if rejected:
             messagebox.showerror(
                 "安全攔截",
-                "偵測到紀錄中包含超出截圖資料夾範圍或不安全的路徑，已拒絕清理：\n\n" + "\n".join(rejected),
+                "偵測到紀錄中包含不安全路徑或原檔內容與打包時不符，已拒絕清理：\n\n" + "\n".join(rejected),
             )
             return
         if not safe_files:
@@ -1924,8 +2080,9 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
         confirmed = messagebox.askyesno(
             "確認移至資源回收桶",
             f"您已確認「{rec.zip_name}」打包沒問題嗎？\n\n"
+            f"來源資料夾：{allowed_source}\n"
             f"即將把本次打包範圍內的 {len(safe_files)} 張原檔"
-            f"（共 {format_size(total_bytes)}）全數移至 Windows 資源回收桶。\n"
+            f"（共 {format_size(total_bytes)}，已通過 SHA-256 雜湊比對）全數移至 Windows 資源回收桶。\n"
             f"（移至回收桶後若需還原仍可從資源回收桶救回）",
         )
         if not confirmed:
@@ -2088,7 +2245,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
             history_tree.selection_set(first_id)
         show_record_details()
 
-    append_log(f"程式已就緒（v3.2 資安強化版）。設定與紀錄集中儲存於：{data_paths.data_dir}")
+    append_log(f"程式已就緒（v3.3 資安與零網路強化版）。設定與紀錄集中儲存於：{data_paths.data_dir}")
     refresh_history_table()
 
     def on_close() -> None:
@@ -2100,7 +2257,7 @@ def launch_gui(initial_data_dir: Optional[Path] = None) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="截圖自動壓縮歸檔工具 v3.2")
+    parser = argparse.ArgumentParser(description="截圖自動壓縮歸檔工具 v3.3")
     parser.add_argument(
         "--run-once",
         action="store_true",
@@ -2126,7 +2283,10 @@ def main() -> int:
             safe_print(f"ERROR: {rec.error_message}", error=True)
             return 1
         if rec.status == "略過":
-            safe_print(f"略過: 無新圖片（已略過 {rec.skipped_count} 張先前已打包圖片）")
+            if rec.error_message:
+                safe_print(f"略過: {rec.error_message}")
+            else:
+                safe_print(f"略過: 無新圖片（已略過 {rec.skipped_count} 張先前已打包圖片）")
         else:
             safe_print(
                 f"成功: {rec.zip_name}（本次打包 {rec.file_count} 張，略過 {rec.skipped_count} 張，重打包 {rec.requeued_count} 張）"
