@@ -6,7 +6,8 @@
 ![Network](https://img.shields.io/badge/Network-100%25%20Offline%20%7C%20Zero--Network-2EA44F)
 
 專為解決電腦長期累積大量螢幕截圖佔用空間而設計的**純離線自動化歸檔工具**。程式可依「每天固定時間」或「自訂間隔時間」自動將截圖原檔壓縮為以日期範圍命名的 ZIP 檔案，並具備智慧去重、壓縮包存在性雙向驗證、專屬資料夾集中管理，以及實體零網路與多層防禦性資安機制。
-
+---
+https://github.com/user-attachments/assets/6678536a-cf43-4572-91d0-9b402f307cfb
 ---
 
 ## ✨ 核心功能特色
@@ -113,6 +114,10 @@ ScreenshotAutoArchiver.exe --run-once --data-dir "D:\MyTools\ScreenshotArchiverD
 ---
 
 ## ⚠️ 開發者免責聲明（Disclaimer）
+
+
+
+
 
 > [!WARNING]
 > **免責聲明（As Is）**：本軟體按**「現狀」（AS IS）**提供，不附帶任何明示或默示之擔保（包括但不限於適售性、特定用途適用性及無侵權之擔保）。原作者對因使用、誤用或無法使用本軟體所導致之任何直接、間接、附帶、特殊或衍生性損害（包含但不限於資料遺失、檔案誤刪、系統異常或營業中斷）**均不負任何擔保或損害賠償責任，所有使用風險概由使用者自行承擔**。
