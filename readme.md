@@ -1,3 +1,8 @@
+[繁體中文](#繁體中文) | [English](#english)
+
+---
+
+<a id="繁體中文"></a>
 # 截圖自動壓縮歸檔工具 (Screenshot Auto Archiver) v3.3
 
 ![Version](https://img.shields.io/badge/Version-v3.3-blue)
@@ -6,15 +11,10 @@
 ![Network](https://img.shields.io/badge/Network-100%25%20Offline%20%7C%20Zero--Network-2EA44F)
 
 專為解決電腦長期累積大量螢幕截圖佔用空間而設計的**純離線自動化歸檔工具**。程式可依「每天固定時間」或「自訂間隔時間」自動將截圖原檔壓縮為以日期範圍命名的 ZIP 檔案，並具備智慧去重、壓縮包存在性雙向驗證、專屬資料夾集中管理，以及實體零網路與多層防禦性資安機制。
+
 ---
 
-
-
-
 https://github.com/user-attachments/assets/85881e4a-9213-4923-ad70-78377ae20461
-
-
-
 
 ---
 
@@ -118,16 +118,143 @@ ScreenshotAutoArchiver.exe --run-once --data-dir "D:\MyTools\ScreenshotArchiverD
 * **移動 `ScreenshotAutoArchiver` 資料夾的位置後，背景排程還能運作嗎？**
   若移動了程式所在資料夾，請開啟新位置的 `ScreenshotAutoArchiver.exe`，重新點擊一次 **「一鍵註冊 Windows 背景自動排程」** 以更新排程指向的執行檔路徑。
 
-
 ---
 
 ## ⚠️ 開發者免責聲明（Disclaimer）
-
-
-
-
 
 > [!WARNING]
 > **免責聲明（As Is）**：本軟體按**「現狀」（AS IS）**提供，不附帶任何明示或默示之擔保（包括但不限於適售性、特定用途適用性及無侵權之擔保）。原作者對因使用、誤用或無法使用本軟體所導致之任何直接、間接、附帶、特殊或衍生性損害（包含但不限於資料遺失、檔案誤刪、系統異常或營業中斷）**均不負任何擔保或損害賠償責任，所有使用風險概由使用者自行承擔**。
 
 * 本工具涉及本機檔案之壓縮、移動至資源回收桶及刪除操作。強烈建議使用者於正式啟用自動清理或永久刪除模式前，先使用預設的**「打包後保留原檔、人工確認無誤再移至資源回收桶」**模式進行測試，並妥善做好重要圖片的異地備份。
+
+[⬆️ 回到頂部 (Back to Top)](#繁體中文)
+
+---
+---
+
+<a id="english"></a>
+# Screenshot Auto Archiver v3.3
+
+![Version](https://img.shields.io/badge/Version-v3.3-blue)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6)
+![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
+![Network](https://img.shields.io/badge/Network-100%25%20Offline%20%7C%20Zero--Network-2EA44F)
+
+A **100% offline automated archiving utility** designed to reclaim disk space from large accumulations of screenshots over time. It automatically compresses original screenshot files into date-range-named ZIP archives at a daily scheduled time or custom interval, featuring smart deduplication, two-way archive existence verification, centralized dedicated folder management, physical zero-network isolation, and multi-layered defensive security mechanisms.
+
+---
+
+https://github.com/user-attachments/assets/85881e4a-9213-4923-ad70-78377ae20461
+
+---
+
+## ✨ Key Features
+
+* **Flexible Auto-Scheduling**: Supports a "Daily Fixed Time" (24-hour `HH:MM` format) or "Custom Interval" (minutes/hours/days). Can be monitored via the in-app countdown timer or registered with a single click in the Windows Task Scheduler to run silently in the background (continues running on schedule even when the window is closed).
+* **Automatic Date-Range Naming**: Automatically reads the actual capture/modification timestamps of each screenshot batch and names the archive in `YYYY-MM-DD_to_YYYY-MM-DD.zip` format (if multiple batches are archived on the same day, `_2`, `_3`, etc. are automatically appended to prevent overwriting).
+* **Smart Deduplication + Two-Way Archive Verification**: Builds a deduplication index (`archived_index.json`) using "File Path Fingerprint + SHA-256 Content Hash + Target ZIP Physical Path":
+  * **Prevent Duplicate Archiving**: Even if original files remain in the screenshot folder after archiving, subsequent scheduled runs automatically skip already-archived images.
+  * **Automatic Re-Archiving on Missing Files**: If an existing `.zip` archive is deleted or corrupted while the original screenshots remain in the source folder, the next run automatically detects the missing archive and re-packages that batch of images.
+* **Centralized Dedicated Folder Management**: All configuration files, archiving history, deduplication indexes, and execution logs are stored in a single dedicated folder (defaulting to `ScreenshotArchiver_Data` alongside the executable). You can specify or create a new folder anytime within the UI with automatic migration of existing data files.
+* **Safe Review & Source Cleanup**: Enforces ZIP integrity (CRC) verification immediately after compression. Defaults to "Keep original files first, then move to the Windows Recycle Bin in one click after manual review," while also supporting automatic move to Recycle Bin, automatic permanent deletion, or keeping original files indefinitely.
+
+---
+
+## 🔒 Security Architecture & Hardening (v3.3 Highlights)
+
+This tool follows the Principle of Least Privilege and Defense-in-Depth across both its codebase architecture and build pipeline, and is thoroughly optimized to prevent false-positive detections by antivirus software:
+
+1. **Physical Zero-Network Module Isolation**: Uses 100% offline Python standard libraries only. In v3.3, `uuid` was replaced with `secrets` for identifier generation, and network modules such as `socket`, `_socket`, `ssl`, `http`, and `urllib.request` are strictly excluded at build time, ensuring the compiled binary has zero network capability at the binary level.
+2. **Non-Dropper & Low-Entropy Build**: `build_exe.bat` defaults to a `--onedir` standalone directory structure with `--noupx` enforced and embedded PE version metadata (`version_info.txt`). It does not extract `.pyd`/`.dll` files into the system temporary directory at runtime, eliminating "Trojan Dropper" false positives from static AI and sandbox antivirus engines at the root.
+3. **System Core & Drive Root Directory Blocking**: Built-in `is_dangerous_system_dir()` protection strictly prohibits setting the source, output, or application data folders to drive roots (such as `C:\`, `D:\`) or sensitive system directories including `Windows`, `Program Files`, `ProgramData`, and `Users`.
+4. **Full Path-Chain Symlink & NTFS Junction Protection**: Uses `os.lstat()` and Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) to inspect the source directory, output directory, every parent directory along the path chain, and each individual image file, preventing cross-directory file reads or deletions via symbolic links or directory junctions.
+5. **Pre-Cleanup SHA-256 Anti-Tampering Check & Win32 API Hardening**: Before moving archived images to the Recycle Bin, the tool recalculates the SHA-256 hash of each original file and verifies it against the archive record (preventing `history.json` tampering or file substitution). Calls to `SHFileOperationW` enforce `FOF_FILESONLY | FOF_NORECURSION` and execute in batches.
+6. **Atomic Exclusive Writes & Cross-Process File Locking**: All JSON configurations, history logs, indexes, and temporary ZIP files are exclusively created via `O_CREAT | O_EXCL` using high-entropy random temporary filenames, flushed via `fsync`, verified for integrity, and atomically swapped using `os.replace()` (mitigating CWE-377 and TOCTOU). `ArchiveJobLock` prevents concurrency conflicts between scheduled background tasks and manual runs.
+7. **Absolute System Executable Paths & Strict CLI Filtering (Mitigating CWE-427 / Injection)**: Invocations of `schtasks.exe` and `explorer.exe` always resolve and verify physical executables under `%SystemRoot%\System32` and `%SystemRoot%`. Special shell characters (`" % & | < > ^ ; !`) are strictly filtered from scheduled command lines, and scheduled tasks are registered exclusively under standard user least-privilege permissions.
+
+---
+
+## 🖼️ Supported Image Formats
+
+`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `.gif`, `.tif`, `.tiff`, `.heic`, `.avif`
+
+---
+
+## 🛠️ Requirements & Building the EXE
+
+### Option 1: Run Directly with Python
+* Requires **Python 3.9 or higher** (no third-party packages needed).
+* Run the following command to launch the GUI:
+  ```bash
+  python screenshot_auto_archiver.py
+  ```
+
+### Option 2: Package as a Standalone Windows Executable (Recommended)
+1. Ensure `screenshot_auto_archiver.py` and `build_exe.bat` are located in the same folder.
+2. Double-click `build_exe.bat` to run it (the script clears environment variable pollution, creates an isolated virtual environment `.build_venv`, installs a pinned version of `pyinstaller==6.11.1`, embeds version metadata, and excludes all network modules).
+3. Once built, the main executable is located at `dist\ScreenshotAutoArchiver\ScreenshotAutoArchiver.exe`.
+4. At the end of the build, the script automatically invokes the system `certutil.exe` to display the **SHA-256 hash** of the compiled executable for internal security auditing.
+
+> [!TIP]
+> When using the `--onedir` build, copy or move the entire `ScreenshotAutoArchiver` folder as a whole. **Do not extract or move the `.exe` file by itself.**
+
+---
+
+## 📖 Usage Guide
+
+### 1. GUI Usage
+1. **Path & Dedicated Folder Setup**: Double-click `ScreenshotAutoArchiver.exe`. Under the "Schedule & Settings" tab, verify the **Screenshot Source Folder**, **ZIP Output Folder**, and **App Logs & Config Folder** (you can type a new folder path directly, and it will be created automatically upon saving; drive roots and Windows system directories are automatically blocked).
+2. **Configure Schedule & Cleanup Policy**: Choose between "Daily Fixed Time" or "Custom Interval," and select your post-archiving source file handling policy (recommended: keep the default "Keep original files first, then move to Recycle Bin after manual review").
+3. **Start Schedule or Run Manual Test**:
+   * Click **"Archive Now (Manual)"** to immediately test the compression workflow.
+   * Click **"Register Windows Background Auto-Schedule"** to add the task to the Windows Task Scheduler so it runs automatically on schedule without needing to keep the app window open.
+4. **Review Records & Clean Up Originals**: Switch to the "Archive History, Stats & Cleanup Review" tab to view storage savings per batch and open the ZIP output folder to inspect the archives. Once verified, click **"Confirm Archive OK → Move All Original Files to Recycle Bin"** (the tool re-verifies each original file's SHA-256 hash before safely moving it to the Recycle Bin).
+
+### 2. CLI / External Automation Arguments
+Supports headless silent execution via batch scripts, shortcuts, or external schedulers:
+
+```bat
+:: Run a single archive pass (uses default or configured dedicated data folder)
+ScreenshotAutoArchiver.exe --run-once
+
+:: Run a single archive pass using a specific dedicated config & log folder
+ScreenshotAutoArchiver.exe --run-once --data-dir "D:\MyTools\ScreenshotArchiverData"
+```
+
+---
+
+## 📂 Dedicated Folder File Structure
+
+Once launched, all application data is stored centrally inside the dedicated folder (default: `ScreenshotArchiver_Data\`), keeping the main program directory clean:
+
+| File Name | Description |
+| :--- | :--- |
+| `config.json` | Stores screenshot source path, ZIP output path, schedule settings, and feature toggles |
+| `archived_index.json` | Records SHA-256 hashes and corresponding ZIP paths of archived images to prevent duplicate archiving and detect missing archives for re-packaging |
+| `history.json` | Logs execution timestamps, status, before/after compression size statistics, and per-batch file details (including original file SHA-256 hashes) |
+| `archiver.log` | Complete plain-text execution log and error trace history |
+| `.archiver.lock` | Cross-process lock file preventing data conflicts between background scheduled tasks and manual runs |
+
+---
+
+## ❓ FAQ
+
+* **Why do subsequent runs show "Skipped" even though the original screenshots are still in the folder?**
+  The tool has already recorded this batch of images in `archived_index.json` and verified that the corresponding `.zip` archive still exists intact, so it avoids creating duplicate archives. If you want to clear the history and re-archive everything from scratch, click **"Reset Deduplication Index"** in the top-right corner of the "Archive History" tab.
+* **What happens if I accidentally delete an already-created `.zip` file?**
+  As long as the original screenshots remain in the source folder, the next scheduled or manual run will automatically detect that the original ZIP archive is missing and re-include those images to rebuild a new ZIP file.
+* **Why does the cleanup review say "File content modified; hash does not match archive record"?**
+  Before moving original files to the Recycle Bin, v3.3 re-verifies each file's SHA-256 hash. If an image was modified after archiving (or the log file was externally tampered with), the tool automatically blocks moving that file to protect your data.
+* **Will the background schedule still work if I move the `ScreenshotAutoArchiver` folder to another location?**
+  If you move the application folder, launch `ScreenshotAutoArchiver.exe` from the new location and click **"Register Windows Background Auto-Schedule"** once more to update the executable path in the Windows Task Scheduler.
+
+---
+
+## ⚠️ Disclaimer
+
+> [!WARNING]
+> **Disclaimer (As Is)**: This software is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, and non-infringement. In no event shall the author be liable for any direct, indirect, incidental, special, or consequential damages (including, without limitation, data loss, accidental file deletion, system malfunctions, or business interruption) arising out of the use, misuse, or inability to use this software. **All risks associated with using this software are assumed solely by the user.**
+
+* This tool performs local file compression, Recycle Bin transfers, and file deletion operations. Users are strongly advised to test the workflow using the default **"Keep original files after archiving, move to Recycle Bin after manual review"** mode and maintain off-site backups of important images before enabling automatic cleanup or permanent deletion modes.
+
+[⬆️ Back to Top](#繁體中文)
