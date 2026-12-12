@@ -62,8 +62,8 @@ echo [3/4] Generating PE version metadata (reduces Static ML false positives)...
 echo # UTF-8
 echo VSVersionInfo^(
 echo   ffi=FixedFileInfo^(
-echo     filevers=^(3, 3, 0, 0^),
-echo     prodvers=^(3, 3, 0, 0^),
+echo     filevers=^(4, 0, 0, 0^),
+echo     prodvers=^(4, 0, 0, 0^),
 echo     mask=0x3f,
 echo     flags=0x0,
 echo     OS=0x40004,
@@ -77,11 +77,11 @@ echo       StringTable^(
 echo         u'040904B0',
 echo         [StringStruct^(u'CompanyName', u'Local Offline Utility'^),
 echo          StringStruct^(u'FileDescription', u'Screenshot Auto Archiver ^(Offline ZIP Tool^)'^),
-echo          StringStruct^(u'FileVersion', u'3.3.0.0'^),
+echo          StringStruct^(u'FileVersion', u'4.0.0.0'^),
 echo          StringStruct^(u'InternalName', u'ScreenshotAutoArchiver'^),
 echo          StringStruct^(u'OriginalFilename', u'ScreenshotAutoArchiver.exe'^),
 echo          StringStruct^(u'ProductName', u'Screenshot Auto Archiver'^),
-echo          StringStruct^(u'ProductVersion', u'3.3.0.0'^)]^)
+echo          StringStruct^(u'ProductVersion', u'4.0.0.0'^)]^)
 echo     ]^),
 echo     VarFileInfo^([VarStruct^(u'Translation', [1033, 1200]^)]^)
 echo   ]
